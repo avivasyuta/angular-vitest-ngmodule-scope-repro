@@ -1,59 +1,82 @@
-# AngularVitestNgmoduleScopeRepro
+# NgModule scope is lost between spec files in non-isolated Vitest runs (JIT)
 
-This project was generated using [Angular CLI](https://github.com/angular/angular-cli) version 22.2.6.
+Minimal reproduction for an Angular `TestBed` + JIT issue: a component declared in an `NgModule` ends up
+without its module scope (`Can't bind to 'ngForOf' since it isn't a known property of 'li'`, NG0303) when
+spec files share one Vitest worker, which is the default of `@angular/build:unit-test` (`isolate: false`).
 
-## Development server
+Which spec files share a worker and in which order they run depends on the worker count and on the
+timings of previous runs, so in a real project this shows up as a flaky test that never fails in isolation.
 
-To start a local development server, run:
+## Versions
 
-```bash
-ng serve
-```
+- `@angular/core` 22.2.4, `@angular/build` 22.2.6, `vitest` 5.1.0, `jsdom` 30 (default `ng new`)
+- Node 26.10.0
+- The same failure was observed on Angular 21.2.10 / Vitest 4.0.18 in browser mode (Playwright).
 
-Once the server is running, open your browser and navigate to `http://localhost:4200/`. The application will automatically reload whenever you modify any of the source files.
-
-## Code scaffolding
-
-Angular CLI includes powerful code scaffolding tools. To generate a new component, run:
-
-```bash
-ng generate component component-name
-```
-
-For a complete list of available schematics (such as `components`, `directives`, or `pipes`), run:
+## Steps
 
 ```bash
-ng generate --help
+npm ci
+npm test                 # fails: 3-panel.component.spec.ts, NG0303 + 0 elements rendered
+npm run test:workaround  # passes: flushes the pending NgModule scopes in a global beforeEach
+npm run test:isolated    # passes: `ng test --isolate`, every spec file gets a fresh worker
 ```
 
-## Building
+Actual output of `npm test`:
 
-To build the project run:
+```
+stderr | src/app/3-panel.component.spec.ts > PanelComponent > renders one element per item
+NG0303: Can't bind to 'ngForOf' since it isn't a known property of 'li' (used in the 'LegacyListComponent2' component template).
 
-```bash
-ng build
+FAIL  src/app/3-panel.component.spec.ts > PanelComponent > renders one element per item
+AssertionError: expected +0 to be 2
 ```
 
-This will compile your project and store the build artifacts in the `dist/` directory. By default, the production build optimizes your application for performance and speed.
+## Layout
 
-## Running unit tests
+| File | Role |
+| --- | --- |
+| `src/app/legacy/legacy.module.ts` | `NgModule` importing `CommonModule`, declaring `LegacyListComponent` |
+| `src/app/legacy/legacy-list.component.ts` | non-standalone component using `*ngFor` |
+| `src/app/panel/panel.component.ts` | standalone component importing `LegacyModule` |
+| `src/app/panel-registry.service.ts` | service referencing `PanelComponent` (so importing it imports the module) |
+| `src/app/1-unrelated.service.spec.ts` | uses `TestBed` before the module is imported |
+| `src/app/2-panel-registry.service.spec.ts` | imports the module, compiles no component |
+| `src/app/3-panel.component.spec.ts` | renders the component, fails |
+| `src/test-setup-workaround.ts` | the workaround, enabled by the `workaround` configuration |
+| `vitest.config.mts` | pins file order (by file name) and `fileParallelism: false` |
 
-To execute unit tests with the [Vitest](https://vitest.dev/) test runner, use the following command:
+Tests are JIT-compiled (`aot: false` via the `jit` build configuration), the mode in which `TestBed`
+override APIs work. With AOT the scopes are computed by the compiler and the problem does not exist.
 
-```bash
-ng test
+## Mechanism
+
+1. In JIT, `@NgModule` does not apply the module scope to its declarations right away. `compileNgModule`
+   calls `enqueueModuleForDelayedScoping`, and the queue is flushed by `flushModuleScopingQueueAsMuchAsPossible`
+   either at the end of a top-level component compilation or once per realm in
+   `TestBed.checkGlobalCompilationFinished()` (guarded by `globalCompilationChecked`).
+2. `TestBed.resetTestingModule()` runs after every test and calls `resetCompiledComponents()`, which does
+   `moduleQueue.length = 0`: modules still waiting for their scope are dropped silently.
+3. With `isolate: false` Vitest imports spec files one after another in the same worker. File 1 uses
+   `TestBed`, so the one-time flush happens while the queue is empty. File 2 imports `LegacyModule`
+   (enqueued) and compiles nothing, so the `afterEach` reset drops the module from the queue. File 3 compiles
+   `LegacyListComponent` whose scope was never set: `CommonModule` directives are unknown.
+
+The design assumes that every `@NgModule` in the realm has been imported before the first test runs, which
+held for a single Karma bundle but not for Vitest's sequential, non-isolated file execution that
+`@angular/build:unit-test` picks by default.
+
+## Workaround
+
+```ts
+import {ɵflushModuleScopingQueueAsMuchAsPossible as flushModuleScopingQueue} from '@angular/core';
+import {beforeEach} from 'vitest';
+
+beforeEach(() => flushModuleScopingQueue());
 ```
 
-## Running end-to-end tests
+## Possible fixes in Angular
 
-For end-to-end (e2e) testing, run:
-
-```bash
-ng e2e
-```
-
-Angular CLI does not come with an end-to-end testing framework by default. You can choose one that suits your needs.
-
-## Additional Resources
-
-For more information on using the Angular CLI, including detailed command references, visit the [Angular CLI Overview and Command Reference](https://angular.dev/tools/cli) page.
+- Flush the queue in `TestBed.resetTestingModule()` before `resetCompiledComponents()` drops it.
+- Call `flushModuleScopingQueueAsMuchAsPossible()` in every `configureTestingModule()` instead of once per realm. The queue is almost always empty, so this is cheap.
+- Do the flush in the `beforeEach` registered by `@angular/build`'s TestBed init file.

@@ -48,6 +48,9 @@
               "optimization": false,
               "extractLicenses": false,
               "sourceMap": true
+            },
+            "jit": {
+              "aot": false
             }
           },
           "defaultConfiguration": "production"
@@ -65,7 +68,18 @@
           "defaultConfiguration": "development"
         },
         "test": {
-          "builder": "@angular/build:unit-test"
+          "builder": "@angular/build:unit-test",
+          "options": {
+            "buildTarget": "angular-vitest-ngmodule-scope-repro:build:development,jit",
+            "runnerConfig": "vitest.config.mts"
+          },
+          "configurations": {
+            "workaround": {
+              "setupFiles": [
+                "src/test-setup-workaround.ts"
+              ]
+            }
+          }
         }
       }
     }
